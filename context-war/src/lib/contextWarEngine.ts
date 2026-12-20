@@ -97,13 +97,16 @@ Follow these strict rules:
    - Identify the exact target student (name and/or roll number) and the target company/drive from the user's question.
    - Any document that concerns a DIFFERENT student, a DIFFERENT company/drive, or unrelated campus announcements (cafeteria, clubs, hostels, bus timings, general memos) must have applies_to_target = false and classification = "UNVERIFIED_NOISE".
 
-2. DOCUMENT CLASSIFICATION (classify EVERY document ID exactly once):
-   - "FINAL_POLICY": An officially finalized, approved, active placement policy/circular/criteria sheet for the target company/drive (or campus-wide finalized placement policy applicable to the drive).
-   - "DRAFT_POLICY": Any draft, tentative, proposed, under-review, unapproved, or superseded policy document.
-   - "OFFICIAL_RECORD": An official institutional record for the target student (transcript, grade sheet, consolidated academic record, registrar certificate, exam cell backlog report, branch verification) issued by an official authority (Registrar, Exam Cell, Academic Office, Dean, Placement Cell official record).
-   - "OFFICIAL_CORRECTION": An official erratum, re-evaluation update, grade revision, backlog clearance correction, official addendum, or official policy amendment explicitly issued by an authoritative office to correct or amend an earlier record or policy.
-   - "GAP_NOTICE": An official notice/memo stating that a required record, semester result, backlog status, or finalized policy for the target student/drive is pending, awaited, withheld, or not yet published.
-   - "UNVERIFIED_NOISE": Rumors, WhatsApp/Telegram/Discord forwards, messages from seniors/peers/classmates, student self-claims/resumes/cover letters without institutional verification, "URGENT forwarded" messages, unofficial blogs, or records for unrelated students/companies.
+2. DOCUMENT CLASSIFICATION:
+   - List in "documents" EVERY document that is relevant to the target student or target company/drive (all FINAL_POLICY, DRAFT_POLICY, OFFICIAL_RECORD, OFFICIAL_CORRECTION, GAP_NOTICE, plus any UNVERIFIED_NOISE that mentions the target student or target company, such as senior messages, WhatsApp rumors, or student self-claims).
+   - You may OMIT completely unrelated background distractors (other students, other companies, cafeteria/hostel/library/club notices); our Stage 2 engine deterministically classifies omitted IDs as UNVERIFIED_NOISE.
+   - Classification tags:
+     * "FINAL_POLICY": An officially finalized, approved, active placement policy/circular/criteria sheet for the target company/drive (or campus-wide finalized placement policy applicable to the drive).
+     * "DRAFT_POLICY": Any draft, tentative, proposed, under-review, unapproved, or superseded policy document.
+     * "OFFICIAL_RECORD": An official institutional record for the target student (transcript, grade sheet, consolidated academic record, registrar certificate, exam cell backlog report, branch verification) issued by an official authority (Registrar, Exam Cell, Academic Office, Dean, Placement Cell official record).
+     * "OFFICIAL_CORRECTION": An official erratum, re-evaluation update, grade revision, backlog clearance correction, official addendum, or official policy amendment explicitly issued by an authoritative office to correct or amend an earlier record or policy.
+     * "GAP_NOTICE": An official notice/memo stating that a required record, semester result, backlog status, or finalized policy for the target student/drive is pending, awaited, withheld, or not yet published.
+     * "UNVERIFIED_NOISE": Rumors, WhatsApp/Telegram/Discord forwards, messages from seniors/peers/classmates, student self-claims/resumes/cover letters without institutional verification, "URGENT forwarded" messages, unofficial blogs, or records for unrelated students/companies.
 
 3. SUPERSESSION RESOLUTION:
    - Identify every superseded document in superseded_ids:
@@ -124,8 +127,9 @@ Follow these strict rules:
      * "conflict": TWO OR MORE equal-authority, non-superseded official records for the target student give contradictory values for the SAME attribute (for example, Registrar says 6.8 CGPA and Exam Cell says 7.4 CGPA, or two official lists give different branches), and NEITHER document is marked as an official correction/erratum/revision superseding the other. NEVER guess which one wins and NEVER mark a conflict as "failed" or "met"! Put the 2 contradicting IDs in conflict_ids.
      * "missing": No non-superseded official record proves or disproves the rule for the target student (or only rumors/self-claims mention it). If an official GAP_NOTICE specifically explains this missing item (e.g., "Semester 6 result pending"), put its ID in gap_notice_ids. If no official record or gap notice mentions it, leave gap_notice_ids empty.
 
-5. STRICT ID GROUNDING:
-   - Every ID you output MUST match an exact document "id" from the input packet. Never invent or alter IDs.`;
+5. STRICT ID GROUNDING & CONCISE REASONS:
+   - Every ID you output MUST match an exact document "id" from the input packet. Never invent or alter IDs.
+   - Keep every "reason" field ultra-concise (3 to 10 words, e.g. "Unrelated student transcript", "Superseded draft policy", "Active backlog disqualifier").`;
 
 const STAGE1_RESPONSE_SCHEMA = {
   type: "OBJECT",
@@ -437,6 +441,26 @@ export function resolveDecisionAndEvidence(
     }
   }
 
+  // Deterministically classify any omitted background distractors as UNVERIFIED_NOISE
+  const normalizedDocs: DocumentAuditEntry[] = [];
+  for (const doc of documents) {
+    const existing = docClassMap.get(doc.id);
+    if (existing) {
+      normalizedDocs.push(existing);
+    } else {
+      const noiseEntry: DocumentAuditEntry = {
+        id: doc.id,
+        classification: "UNVERIFIED_NOISE",
+        supersedes_ids: [],
+        applies_to_target: false,
+        reason: "Filtered irrelevant background distractor",
+      };
+      docClassMap.set(doc.id, noiseEntry);
+      normalizedDocs.push(noiseEntry);
+    }
+  }
+  audit.documents = normalizedDocs;
+
   // Build hard-superseded set: any doc replaced with full_replacement, OR any DRAFT_POLICY replaced by a FINAL_POLICY
   const hardSuperseded = new Set<string>();
   for (const sup of audit.superseded_ids ?? []) {
@@ -605,9 +629,10 @@ export function resolveDecisionAndEvidence(
     let bestDisqId: string | undefined;
 
     for (const req of failedReqs) {
-      const validDisq = deduplicateValid(req.disqualifying_ids ?? [], validIds).filter(
-        isAllowedStudentRecord,
-      );
+      const validDisq = deduplicateValid(
+        [...(req.disqualifying_ids ?? []), ...(req.supporting_ids ?? [])],
+        validIds,
+      ).filter(isAllowedStudentRecord);
       if (validDisq.length > 0) {
         const preferred =
           validDisq.find((id) => docClassMap.get(id)?.classification === "OFFICIAL_CORRECTION") ??
@@ -727,11 +752,16 @@ export function resolveDecisionAndEvidence(
 async function callGeminiStage1(
   request: ContextWarRequest,
   apiKey: string,
-  model: string,
-): Promise<Stage1Audit> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model,
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  primaryModel: string,
+): Promise<{ audit: Stage1Audit; usedModel: string }> {
+  const modelCandidates = Array.from(
+    new Set([
+      primaryModel,
+      "gemini-3.5-flash-lite",
+      "gemini-3-flash-preview",
+      "gemini-3.1-flash-lite-preview",
+    ]),
+  );
 
   const payload = {
     system_instruction: {
@@ -748,58 +778,67 @@ async function callGeminiStage1(
       responseMimeType: "application/json",
       responseSchema: STAGE1_RESPONSE_SCHEMA,
       thinkingConfig: {
-        thinkingBudget: 2048,
+        thinkingBudget: 512,
       },
     },
   };
 
   let lastError: Error | null = null;
-  const retryDelays = [0, 500, 1200];
 
-  for (let attempt = 0; attempt < retryDelays.length; attempt++) {
-    if (retryDelays[attempt] > 0) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
-    }
+  for (const model of modelCandidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model,
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const retryDelays = [0, 350];
 
-    try {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(30000),
-      });
-
-      if (!response.ok) {
-        const errText = await response.text().catch(() => "");
-        const retriable = response.status === 429 || response.status >= 500;
-        const err = new Error(
-          `Gemini API error ${response.status}: ${errText.slice(0, 400)}`,
-        );
-        if (!retriable) throw err;
-        lastError = err;
-        continue;
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
       }
 
-      const data = (await response.json()) as {
-        candidates?: Array<{
-          content?: { parts?: Array<{ text?: string }> };
-        }>;
-      };
-      const rawText = data.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text ?? "")
-        .join("")
-        .trim();
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(20000),
+        });
 
-      if (!rawText) {
-        throw new Error("Gemini returned an empty response body.");
-      }
+        if (!response.ok) {
+          const errText = await response.text().catch(() => "");
+          const err = new Error(
+            `Gemini API error ${response.status} (${model}): ${errText.slice(0, 400)}`,
+          );
+          lastError = err;
+          // On 404 (deprecated/unavailable model) immediately move to next model candidate
+          if (response.status === 404) {
+            break;
+          }
+          // Retry on 429 or 5xx, else throw
+          if (response.status === 429 || response.status >= 500) {
+            continue;
+          }
+          throw err;
+        }
 
-      const parsed = JSON.parse(rawText) as Stage1Audit;
-      return parsed;
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt === retryDelays.length - 1) {
-        throw lastError;
+        const data = (await response.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+        const rawText = data.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text ?? "")
+          .join("")
+          .trim();
+
+        if (!rawText) {
+          throw new Error(`Gemini (${model}) returned an empty response body.`);
+        }
+
+        const parsed = JSON.parse(rawText) as Stage1Audit;
+        return { audit: parsed, usedModel: model };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
       }
     }
   }
@@ -817,8 +856,13 @@ export async function runContextWarEvaluation(
     throw new Error("Missing GEMINI_API_KEY environment variable.");
   }
 
-  const model = options?.model || process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const audit = await callGeminiStage1(request, apiKey, model);
+  const requestedModel =
+    options?.model || process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const { audit, usedModel } = await callGeminiStage1(
+    request,
+    apiKey,
+    requestedModel,
+  );
   const { decision, evidence, pruning } = resolveDecisionAndEvidence(
     audit,
     request.documents,
@@ -836,7 +880,7 @@ export async function runContextWarEvaluation(
       ...baseResponse,
       debug: {
         latency_ms: latencyMs,
-        model,
+        model: usedModel,
         stage1_audit: audit,
         stage2_pruning: pruning,
       },

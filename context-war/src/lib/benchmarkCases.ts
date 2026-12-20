@@ -175,6 +175,18 @@ function buildDistractorPool(caseTag: string, targetStudent: string, targetCompa
       date: "2026-09-29",
       content: `Students who register for a drive and miss the Pre-Placement Talk without prior leave risk a 1-drive suspension.`,
     },
+    {
+      title: "Campus Innovation Lab Access Hours",
+      source: "Academic Infrastructure Desk",
+      date: "2026-10-10",
+      content: `The IoT and Hardware Prototyping Lab in Block D will remain open until 9:00 PM on weekdays for final-year project teams.`,
+    },
+    {
+      title: "Other Student Transcript — Siddhi Sharma (21ECE041)",
+      source: "Office of the Registrar",
+      date: "2026-10-05",
+      content: `Official Grade Sheet for Siddhi Sharma (21ECE041). Branch: ECE. CGPA: 8.15. Active Backlogs: 0.`,
+    },
   ];
 
   return pool.map((item, idx) => ({
