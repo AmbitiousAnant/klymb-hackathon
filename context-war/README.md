@@ -110,6 +110,6 @@ Tested against `http://localhost:3000/api/context-war` across 17 adversarial 30-
 - **Decision Accuracy**: **17 / 17 (100.0%)**
 - **Perfect 100/100 Cases**: **17 / 17**
 - **Average Score**: **100.00 / 100** (40/40 decision + 60.0/60.0 evidence $F_1$)
-- **Average Latency**: **6,207 ms**
+- **Average Latency**: **6,501 ms** (verified against production `next start`)
 
 See [`PROMPTS.md`](PROMPTS.md) for the full per-case score table and prompt/pruner engineering log.

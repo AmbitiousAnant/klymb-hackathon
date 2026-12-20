@@ -112,7 +112,7 @@ Follow these strict rules:
    - Identify every superseded document in superseded_ids:
      * If a FINAL_POLICY replaces a DRAFT_POLICY (or an earlier full policy), mark the draft/older policy with replacement_mode = "full_replacement".
      * If an OFFICIAL_CORRECTION (e.g. revised CGPA / re-evaluation result / cleared backlog certificate) replaces an earlier transcript/record for that metric or record, mark the earlier record with replacement_mode = "full_replacement" so the outdated failing/stale record is NEVER cited.
-     * ONLY use replacement_mode = "partial_amendment" when an official policy amendment/addendum relaxes or alters ONE clause of a FINAL_POLICY while other active rules required for the question remain ONLY in the base FINAL_POLICY (in that case, BOTH the base FINAL_POLICY and the amendment belong in active_policy_ids, and each rule's policy_source_ids should reference the doc(s) defining that active rule).
+     * ONLY use replacement_mode = "partial_amendment" when an official policy amendment/addendum relaxes or alters SOME clauses of a base FINAL_POLICY while other active rules required for the question remain ONLY in the base FINAL_POLICY (for example, the addendum relaxes CGPA/branch while stating other rules like Active Backlogs == 0 in the base policy remain binding). In that case, DO NOT mark the base FINAL_POLICY as full_replacement and DO NOT put it in supersedes_ids as a full replacement—include BOTH the base FINAL_POLICY and the addendum in active_policy_ids, and set each rule's policy_source_ids to the document that supplies that rule's active requirement (e.g., base policy for Backlogs == 0, addendum for relaxed CGPA/Branch).
      * If a newer official policy replaces an older policy in full, only the newer policy belongs in active_policy_ids.
    - If NO FINAL_POLICY exists for the target drive (only DRAFT_POLICY or nothing), active_policy_ids MUST be [] (empty array). Put any official notice stating the policy is awaiting approval into policy_gap_notice_ids.
 
@@ -259,8 +259,8 @@ export function getDocumentText(doc: ContextWarDocument): string {
   if (typeof doc.body === "string" && doc.body.trim().length > 0) {
     return doc.body;
   }
-  const rest = { ...doc };
-  delete rest.id;
+  const { id: omittedId, ...rest } = doc;
+  void omittedId;
   return JSON.stringify(rest);
 }
 
@@ -310,22 +310,22 @@ function solveMinimumSetCover(
   if (nonEmptySets.length === 0) return [];
 
   const numReqs = nonEmptySets.length;
-  const fullMask = numReqs >= 30 ? -1 : (1 << numReqs) - 1;
-
-  // Map each candidate doc ID to bitmask (using BigInt to safely handle >30 requirements)
-  const candidates = new Map<string, bigint>();
-  const targetMask = (1n << BigInt(numReqs)) - 1n;
+  const candidates = new Map<string, Set<number>>();
 
   nonEmptySets.forEach((docIds, reqIdx) => {
-    const bit = 1n << BigInt(reqIdx);
     for (const id of docIds) {
-      candidates.set(id, (candidates.get(id) ?? 0n) | bit);
+      let covered = candidates.get(id);
+      if (!covered) {
+        covered = new Set<number>();
+        candidates.set(id, covered);
+      }
+      covered.add(reqIdx);
     }
   });
 
   // Sort candidates deterministically: more covered rules first, OFFICIAL_CORRECTION preferred, then document order
   const sortedCandidates = Array.from(candidates.entries()).sort((a, b) => {
-    const countDiff = countBits(b[1]) - countBits(a[1]);
+    const countDiff = b[1].size - a[1].size;
     if (countDiff !== 0) return countDiff;
     const aCorr = docClassMap.get(a[0])?.classification === "OFFICIAL_CORRECTION" ? 1 : 0;
     const bCorr = docClassMap.get(b[0])?.classification === "OFFICIAL_CORRECTION" ? 1 : 0;
@@ -333,14 +333,18 @@ function solveMinimumSetCover(
     return (docOrderMap.get(a[0]) ?? 9999) - (docOrderMap.get(b[0]) ?? 9999);
   });
 
-  // Drop strictly dominated candidates (whose bitmask is a strict subset of another candidate's mask)
-  const prunedCandidates: Array<[string, bigint]> = [];
-  for (const cand of sortedCandidates) {
-    const dominated = prunedCandidates.some(
-      ([, otherMask]) => (cand[1] & otherMask) === cand[1] && otherMask !== cand[1],
-    );
+  // Drop strictly dominated candidates (whose coverage set is a strict subset of another candidate)
+  const prunedCandidates: Array<[string, Set<number>]> = [];
+  for (const [id, cov] of sortedCandidates) {
+    const dominated = prunedCandidates.some(([, otherCov]) => {
+      if (otherCov.size <= cov.size) return false;
+      for (const reqIdx of cov) {
+        if (!otherCov.has(reqIdx)) return false;
+      }
+      return true;
+    });
     if (!dominated) {
-      prunedCandidates.push(cand);
+      prunedCandidates.push([id, cov]);
     }
   }
 
@@ -348,34 +352,38 @@ function solveMinimumSetCover(
 
   // Greedy upper bound first
   const greedySolution: string[] = [];
-  let greedyMask = 0n;
-  while (greedyMask !== targetMask) {
+  const greedyCovered = new Set<number>();
+  while (greedyCovered.size < numReqs) {
     let bestId: string | null = null;
     let bestGain = 0;
-    let bestNewMask = greedyMask;
-    for (const [id, mask] of prunedCandidates) {
-      const nextMask = greedyMask | mask;
-      const gain = countBits(nextMask ^ greedyMask);
+    let bestCov: Set<number> | null = null;
+    for (const [id, cov] of prunedCandidates) {
+      let gain = 0;
+      for (const reqIdx of cov) {
+        if (!greedyCovered.has(reqIdx)) gain++;
+      }
       if (gain > bestGain) {
         bestGain = gain;
         bestId = id;
-        bestNewMask = nextMask;
+        bestCov = cov;
       }
     }
-    if (!bestId) break;
+    if (!bestId || !bestCov) break;
     greedySolution.push(bestId);
-    greedyMask = bestNewMask;
+    for (const reqIdx of bestCov) {
+      greedyCovered.add(reqIdx);
+    }
   }
 
-  if (greedyMask === targetMask) {
+  if (greedyCovered.size === numReqs) {
     bestSolution = greedySolution;
   }
 
   // Exact branch-and-bound search up to max size 4 (since policy + 4 = 5 cap)
   const maxSearchDepth = Math.min(bestSolution ? bestSolution.length : 4, 4);
 
-  function search(covered: bigint, chosen: string[]) {
-    if (covered === targetMask) {
+  function search(covered: Set<number>, chosen: string[]) {
+    if (covered.size === numReqs) {
       if (!bestSolution || chosen.length < bestSolution.length) {
         bestSolution = [...chosen];
       }
@@ -385,38 +393,30 @@ function solveMinimumSetCover(
     if (chosen.length >= limit) return;
 
     // Pick the uncovered requirement with the fewest covering candidates (MRV heuristic)
-    let hardestReqBit = 0n;
-    let hardestCovering: Array<[string, bigint]> = [];
+    let hardestReqIdx = -1;
+    let hardestCovering: Array<[string, Set<number>]> = [];
     for (let i = 0; i < numReqs; i++) {
-      const bit = 1n << BigInt(i);
-      if ((covered & bit) !== 0n) continue;
-      const covering = prunedCandidates.filter(([, mask]) => (mask & bit) !== 0n);
-      if (hardestReqBit === 0n || covering.length < hardestCovering.length) {
-        hardestReqBit = bit;
+      if (covered.has(i)) continue;
+      const covering = prunedCandidates.filter(([, cov]) => cov.has(i));
+      if (hardestReqIdx === -1 || covering.length < hardestCovering.length) {
+        hardestReqIdx = i;
         hardestCovering = covering;
       }
     }
 
-    for (const [id, mask] of hardestCovering) {
+    for (const [id, cov] of hardestCovering) {
+      const nextCovered = new Set<number>(covered);
+      for (const reqIdx of cov) {
+        nextCovered.add(reqIdx);
+      }
       chosen.push(id);
-      search(covered | mask, chosen);
+      search(nextCovered, chosen);
       chosen.pop();
     }
   }
 
-  void fullMask;
-  search(0n, []);
+  search(new Set<number>(), []);
   return bestSolution ?? greedySolution;
-}
-
-function countBits(n: bigint): number {
-  let count = 0;
-  let v = n;
-  while (v > 0n) {
-    v &= v - 1n;
-    count++;
-  }
-  return count;
 }
 
 /**
@@ -471,10 +471,17 @@ export function resolveDecisionAndEvidence(
   for (const docEntry of docClassMap.values()) {
     if (docEntry.classification === "OFFICIAL_CORRECTION") {
       for (const targetId of docEntry.supersedes_ids ?? []) {
+        const targetClass = docClassMap.get(targetId)?.classification;
         const isAlreadyPartial = (audit.superseded_ids ?? []).some(
           (s) => s.id === targetId && s.replacement_mode === "partial_amendment",
         );
-        if (!isAlreadyPartial && validIds.has(targetId)) {
+        // Never auto-suppress an active FINAL_POLICY merely because an addendum lists it in supersedes_ids;
+        // a FINAL_POLICY is only suppressed if explicitly marked replacement_mode === "full_replacement".
+        if (
+          !isAlreadyPartial &&
+          validIds.has(targetId) &&
+          targetClass !== "FINAL_POLICY"
+        ) {
           hardSuperseded.add(targetId);
         }
       }
@@ -528,9 +535,26 @@ export function resolveDecisionAndEvidence(
   };
 
   // Resolve active finalized policy IDs
-  let activePolicyIds = deduplicateValid(audit.active_policy_ids ?? [], validIds).filter(
-    isAllowedPolicyDoc,
+  const partialPolicyTargets = (audit.superseded_ids ?? [])
+    .filter((s) => s.replacement_mode === "partial_amendment")
+    .map((s) => s.id);
+  const reqPolicyRefs = (audit.requirements ?? []).flatMap(
+    (r) => r.policy_source_ids ?? [],
   );
+
+  let activePolicyIds = deduplicateValid(
+    [
+      ...(audit.active_policy_ids ?? []),
+      ...partialPolicyTargets.filter(
+        (id) => docClassMap.get(id)?.classification === "FINAL_POLICY",
+      ),
+      ...reqPolicyRefs.filter(
+        (id) => docClassMap.get(id)?.classification === "FINAL_POLICY",
+      ),
+    ],
+    validIds,
+  ).filter(isAllowedPolicyDoc);
+
   if (activePolicyIds.length === 0) {
     // Recover from document classification if model tagged FINAL_POLICY on docs
     activePolicyIds = Array.from(docClassMap.values())
@@ -711,9 +735,12 @@ export function resolveDecisionAndEvidence(
 
   // Rule D (eligible): All requirements met -> minimal policy + minimum set cover of official records
   if (requirements.length > 0 && requirements.every((r) => r.status === "met")) {
-    // Determine minimal policy IDs needed across all met rules
+    // Determine minimal policy IDs needed across all met rules (including base policy if partially amended)
+    const partialBasePolicies = deduplicateValid(partialPolicyTargets, validIds).filter(
+      (id) => activePolicySet.has(id),
+    );
     const neededPolicyIds = deduplicateValid(
-      requirements.flatMap((r) => getRulePolicyIds(r)),
+      [...partialBasePolicies, ...requirements.flatMap((r) => getRulePolicyIds(r))],
       validIds,
     ).filter((id) => activePolicySet.has(id));
 

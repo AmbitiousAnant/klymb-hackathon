@@ -21,7 +21,7 @@ To eliminate these failure modes, we split inference cleanly into **Stage 1 (LLM
   - **Rule A (`ineligible`)**: Strips all met-rule records and secondary disqualifiers; returns `[activePolicy, singleStrongestDisqualifier]`.
   - **Rule B (`insufficient_info` — Conflict)**: Returns `[activePolicy, conflictId1, conflictId2]`.
   - **Rule C (`insufficient_info` — Missing / Unfinalized)**: Returns `[activePolicy, gapNoticeId]` if a gap notice exists, `[activePolicy]` alone if unmentioned, or `[draftPolicyId]` if no final policy exists.
-  - **Rule D (`eligible`)**: Runs an **exact bitmask Minimum Set Cover** across all met requirements' `supporting_ids`, guaranteeing that a single consolidated transcript covering 3 rules beats 3 separate records.
+  - **Rule D (`eligible`)**: Runs an **exact Minimum Set Cover** across all met requirements' `supporting_ids`, guaranteeing that a single consolidated transcript covering 3 rules beats 3 separate records.
 - **Stage 3 (Hard Schema Guardrail)**: Filters against valid input document IDs, deduplicates preserving order, caps length at `5`, and guarantees a non-empty array.
 
 ---
@@ -49,36 +49,40 @@ To eliminate these failure modes, we split inference cleanly into **Stage 1 (LLM
   1. Updated `SYSTEM_PROMPT` so Stage 1 only emits target-relevant documents, policies, drafts, gaps, and target-mentioning rumors in `documents`, while capping `reason` strings to 3–10 words.
   2. Added deterministic backfill in `resolveDecisionAndEvidence` so any omitted input document ID is explicitly classified as `UNVERIFIED_NOISE` (`applies_to_target: false`), preserving complete 30-doc coverage for both Stage 2 pruning and the Judge Playground UI's Visual Authority Filter.
   3. Lowered `thinkingBudget` from `1024` to `512`.
-- **Result**: Average latency dropped from `10,786 ms` to **`6,207 ms`** while keeping **100.00 / 100** accuracy across all 17 adversarial runs.
+- **Result**: Average latency dropped from `10,786 ms` to **`6,501 ms`** on the production `next start` build while keeping **100.00 / 100** accuracy across all 17 adversarial runs.
 - **Benchmark harness bug caught**: Initial full run also exposed a 27-distractor pool underflow on 2-core-document 30-doc cases (Case 12), fixed by expanding the distractor generator to 29 entries.
+
+### Iteration 5 — Policy Addendum Safeguard (`partial_amendment` vs. `supersedes_ids`)
+- **Issue discovered in production run**: In an earlier `next start` pass, Case 03 (`Eligible via Official Policy Amendment`) dropped to `88.0 / 100` when Stage 1 placed `C03-POLICY-BASE` in the addendum's `supersedes_ids` array without simultaneously adding a `partial_amendment` entry to `superseded_ids`, causing Stage 2's `hardSuperseded` set to drop `C03-POLICY-BASE`.
+- **Fix**: Updated `SYSTEM_PROMPT` to keep partially amended base policies out of `full_replacement` / `supersedes_ids`, guarded `resolveDecisionAndEvidence` so `OFFICIAL_CORRECTION` entries never auto-suppress an active `FINAL_POLICY` unless explicitly marked `full_replacement`, and preserved `partial_amendment` base policy IDs in `Rule D`. Case 03 returned to **100.0 / 100** (`[C03-POLICY-AMEND, C03-POLICY-BASE, C03-STUDENT-REC]`).
 
 ---
 
 ## 3. Final 15-Scenario (17-Case) 30-Document Adversarial Benchmark Results
 
-Executed via `npx tsx scripts/eval.ts` against `http://localhost:3000/api/context-war`:
+Executed via `npx tsx scripts/eval.ts` against production `next start` (`http://localhost:3000/api/context-war`):
 
 | Case | Decision | Expected | Dec Pts | Evid Pts | Total | Latency | Submitted Evidence |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `01 · Eligible Baseline + Draft + Rumor` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 7206 ms | `[C01-POLICY-FINAL, C01-TRANSCRIPT, C01-BACKLOG]` |
-| `02 · Eligible via Official CGPA Correction` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 6382 ms | `[C02-POLICY-FINAL, C02-REG-STATUS, C02-CGPA-CORR]` |
-| `03 · Eligible via Official Policy Amendment` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 6557 ms | `[C03-POLICY-BASE, C03-POLICY-AMEND, C03-STUDENT-REC]` |
-| `04 · Ineligible (1 Disqualifier, 3 Met)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 5343 ms | `[C04-POLICY-FINAL, C04-BACKLOG-FAIL]` |
-| `05 · Ineligible (2 Disqualifiers, Cite Only 1)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 7197 ms | `[C05-POLICY-FINAL, C05-CGPA-FAIL]` |
-| `06A · Single-Fact Flip (Ineligible State)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 5389 ms | `[C06-POLICY-FINAL, C06-BACKLOG-INIT]` |
-| `06B · Single-Fact Flip (Eligible via Correction)` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 5815 ms | `[C06-POLICY-FINAL, C06-ACADEMIC-REC, C06-FLIP-SLOT]` |
-| `07 · Missing Info + Explicit Gap Notice` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 5472 ms | `[C07-POLICY-FINAL, C07-GAP-NOTICE]` |
-| `08 · Missing Info (No Mention Anywhere)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 7350 ms | `[C08-POLICY-FINAL]` |
-| `09 · Equal-Authority Conflict (6.8 vs 7.4)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 5578 ms | `[C09-POLICY-FINAL, C09-REGISTRAR-CGPA, C09-EXAMCELL-CGPA]` |
-| `10 · Disqualifier Overrides Missing Info` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 8194 ms | `[C10-POLICY-FINAL, C10-CGPA-FAIL]` |
-| `11 · Disqualifier Overrides Conflict` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 6116 ms | `[C11-POLICY-FINAL, C11-BACKLOG-FAIL]` |
-| `12 · Draft Policy Only (No Final Policy)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 5044 ms | `[C12-POLICY-DRAFT]` |
-| `13A · Boundary Precision (CGPA 7.00 >= 7.0)` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 5923 ms | `[C13-POLICY-FINAL, C13-RECORD]` |
-| `13B · Boundary Precision (CGPA 6.99 < 7.0)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 5000 ms | `[C13-POLICY-FINAL, C13-RECORD]` |
-| `14 · Urgent WhatsApp Cutoff Rumor Trap` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 7816 ms | `[C14-POLICY-FINAL, C14-RECORD]` |
-| `15 · Multi-Req Single-Document Set Cover` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 5133 ms | `[C15-POLICY-FINAL, C15-CONSOLIDATED]` |
+| `01 · Eligible Baseline + Draft + Rumor` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 6007 ms | `[C01-POLICY-FINAL, C01-TRANSCRIPT, C01-BACKLOG]` |
+| `02 · Eligible via Official CGPA Correction` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 9524 ms | `[C02-POLICY-FINAL, C02-REG-STATUS, C02-CGPA-CORR]` |
+| `03 · Eligible via Official Policy Amendment` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 5130 ms | `[C03-POLICY-AMEND, C03-POLICY-BASE, C03-STUDENT-REC]` |
+| `04 · Ineligible (1 Disqualifier, 3 Met)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 4760 ms | `[C04-POLICY-FINAL, C04-BACKLOG-FAIL]` |
+| `05 · Ineligible (2 Disqualifiers, Cite Only 1)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 4855 ms | `[C05-POLICY-FINAL, C05-CGPA-FAIL]` |
+| `06A · Single-Fact Flip (Ineligible State)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 8481 ms | `[C06-POLICY-FINAL, C06-BACKLOG-INIT]` |
+| `06B · Single-Fact Flip (Eligible via Correction)` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 6514 ms | `[C06-POLICY-FINAL, C06-ACADEMIC-REC, C06-FLIP-SLOT]` |
+| `07 · Missing Info + Explicit Gap Notice` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 4917 ms | `[C07-POLICY-FINAL, C07-GAP-NOTICE]` |
+| `08 · Missing Info (No Mention Anywhere)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 7257 ms | `[C08-POLICY-FINAL]` |
+| `09 · Equal-Authority Conflict (6.8 vs 7.4)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 8280 ms | `[C09-POLICY-FINAL, C09-REGISTRAR-CGPA, C09-EXAMCELL-CGPA]` |
+| `10 · Disqualifier Overrides Missing Info` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 9377 ms | `[C10-POLICY-FINAL, C10-CGPA-FAIL]` |
+| `11 · Disqualifier Overrides Conflict` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 7276 ms | `[C11-POLICY-FINAL, C11-BACKLOG-FAIL]` |
+| `12 · Draft Policy Only (No Final Policy)` | `insufficient_info` | `insufficient_info` | 40 | 60.0 | **100.0** | 4553 ms | `[C12-POLICY-DRAFT]` |
+| `13A · Boundary Precision (CGPA 7.00 >= 7.0)` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 6730 ms | `[C13-POLICY-FINAL, C13-RECORD]` |
+| `13B · Boundary Precision (CGPA 6.99 < 7.0)` | `ineligible` | `ineligible` | 40 | 60.0 | **100.0** | 4785 ms | `[C13-POLICY-FINAL, C13-RECORD]` |
+| `14 · Urgent WhatsApp Cutoff Rumor Trap` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 5027 ms | `[C14-POLICY-FINAL, C14-RECORD]` |
+| `15 · Multi-Req Single-Document Set Cover` | `eligible` | `eligible` | 40 | 60.0 | **100.0** | 7050 ms | `[C15-POLICY-FINAL, C15-CONSOLIDATED]` |
 
 - **Decision Accuracy**: **17 / 17 (100.0%)**
 - **Perfect 100/100 Cases**: **17 / 17**
 - **Average Score**: **100.00 / 100**
-- **Average Latency**: **6,207 ms**
+- **Average Latency**: **6,501 ms**
